@@ -78,8 +78,12 @@
   <select id="caseSel" onchange="selectCase(this.value)"></select>
 
   <div class="row">
-    <button id="vSingle" class="active" onclick="setView('single')">Full 3D Ocean (WRT)</button>
-    <button id="vSplit" onclick="setView('split')">Split: WRT vs. DIA</button>
+    <button id="vSplit" class="active" onclick="setView('split')">Split 3D Ocean</button>
+    <button id="vSpec" onclick="setView('spec3d')">3D S_nl4 Breakdown</button>
+    <button id="vSingle" onclick="setView('single')">Full Ocean</button>
+  </div>
+  <div class="row">
+    <button id="errBtn" class="active" onclick="toggleErr()">🔥 DIA Error Glow: ON</button>
   </div>
 
   <div>
@@ -138,23 +142,39 @@ DATA.cases.forEach((c, i) => {
   sel.appendChild(o);
 });
 
-let caseIdx = 0;
-let viewMode = 'single'; // 'single' | 'split'
+let caseIdx = 1; // Default to 120-deg Hurricane Crossing-Sea Collision (starkest WRT vs DIA breakdown: r = -0.115!)
+let viewMode = 'split'; // 'single' | 'split' | 'spec3d'
 let evoPlay = true;
-let frameF = 0.0;
-let ampScale = 1.8;
+let frameF = 6.0;
+let ampScale = 2.2;
 let themeIdx = 0;
-let polarMode = 'E';
-let yaw = 0.62, pitch = 0.34, camDist = 96.0;
+let polarMode = 'S';
+let showErrGlow = true;
+let yaw = 0.62, pitch = 0.30, camDist = 66.0;
 
 function selectCase(i) { caseIdx = parseInt(i); frameF = 0; }
 function setView(v) {
   viewMode = v;
   document.getElementById('vSingle').classList.toggle('active', v === 'single');
   document.getElementById('vSplit').classList.toggle('active', v === 'split');
-  document.getElementById('splitLine').style.display = v === 'split' ? 'block' : 'none';
-  document.getElementById('badgeL').style.display = v === 'split' ? 'block' : 'none';
-  document.getElementById('badgeR').style.display = v === 'split' ? 'block' : 'none';
+  document.getElementById('vSpec').classList.toggle('active', v === 'spec3d');
+  const isSplit = (v === 'split' || v === 'spec3d');
+  document.getElementById('splitLine').style.display = isSplit ? 'block' : 'none';
+  document.getElementById('badgeL').style.display = isSplit ? 'block' : 'none';
+  document.getElementById('badgeR').style.display = isSplit ? 'block' : 'none';
+  if (v === 'spec3d') {
+    document.getElementById('badgeL').textContent = 'EXACT 6D WRT — S_nl4 ENERGY TRANSFER (GOLD=GAIN, BLUE=LOSS)';
+    document.getElementById('badgeR').textContent = '1985 DIA SHORTCUT — WRONG QUADRANT & SIGN (2D r = -0.115!)';
+  } else {
+    document.getElementById('badgeL').textContent = 'EXACT 6D HASSELMANN / WRT (4.87M QUADS)';
+    document.getElementById('badgeR').textContent = '1985 DIA SHORTCUT (RED GLOW = HEIGHT ERROR vs WRT)';
+  }
+}
+function toggleErr() {
+  showErrGlow = !showErrGlow;
+  const b = document.getElementById('errBtn');
+  b.textContent = showErrGlow ? '🔥 DIA Error Glow: ON' : '🔥 DIA Error Glow: OFF';
+  b.classList.toggle('active', showErrGlow);
 }
 function toggleEvo() {
   evoPlay = !evoPlay;
@@ -215,52 +235,63 @@ const OCEAN_VS = `#version 300 es
 precision highp float;
 layout(location=0) in vec2 aPos;
 uniform mat4 uVP;
-uniform float uTime, uAmpScale;
-uniform vec4 uWaveA[96]; // (kx, kz, omega, amp)
-uniform float uWaveP[96]; // phase
+uniform float uTime, uAmpScale, uErrMode;
+uniform vec4 uWaveA[96];
+uniform float uWaveP[96];
+uniform vec4 uRefWaveA[96];
+uniform float uRefWaveP[96];
 out vec3 vWorldPos;
 out vec3 vNormal;
 out float vFoam;
 out float vCrest;
+out float vErrH;
 
 void main() {
   vec3 pos = vec3(aPos.x, 0.0, aPos.y);
   vec3 dPdx = vec3(1.0, 0.0, 0.0);
   vec3 dPdz = vec3(0.0, 0.0, 1.0);
   float steepAcc = 0.0;
+  float refY = 0.0;
 
   for (int i = 0; i < 96; ++i) {
     vec4 w = uWaveA[i];
     float A = w.w * uAmpScale;
-    if (A < 1e-4) continue;
-    vec2 kv = w.xy;
-    float km = length(kv) + 1e-6;
-    vec2 dir = kv / km;
-    float ph = dot(kv, aPos) - w.z * uTime + uWaveP[i];
-    float s = sin(ph), c = cos(ph);
-    // Gentle Gerstner orbital steepening (capped so crossing seas sharpen without self-folding)
-    float Q = min(0.32, 0.55 / max(1.0, km * A * 26.0));
-    float QA = Q * A;
-    pos.x -= dir.x * QA * s;
-    pos.z -= dir.y * QA * s;
-    pos.y += A * c;
+    if (A >= 1e-4) {
+      vec2 kv = w.xy;
+      float km = length(kv) + 1e-6;
+      vec2 dir = kv / km;
+      float ph = dot(kv, aPos) - w.z * uTime + uWaveP[i];
+      float s = sin(ph), c = cos(ph);
+      float Q = min(0.32, 0.55 / max(1.0, km * A * 26.0));
+      float QA = Q * A;
+      pos.x -= dir.x * QA * s;
+      pos.z -= dir.y * QA * s;
+      pos.y += A * c;
 
-    float kA = km * A;
-    dPdx.x -= dir.x * dir.x * Q * kA * c;
-    dPdx.y -= dir.x * kA * s;
-    dPdx.z -= dir.x * dir.y * Q * kA * c;
+      float kA = km * A;
+      dPdx.x -= dir.x * dir.x * Q * kA * c;
+      dPdx.y -= dir.x * kA * s;
+      dPdx.z -= dir.x * dir.y * Q * kA * c;
 
-    dPdz.x -= dir.y * dir.x * Q * kA * c;
-    dPdz.y -= dir.y * kA * s;
-    dPdz.z -= dir.y * dir.y * Q * kA * c;
-    steepAcc += kA * max(0.0, c);
+      dPdz.x -= dir.y * dir.x * Q * kA * c;
+      dPdz.y -= dir.y * kA * s;
+      dPdz.z -= dir.y * dir.y * Q * kA * c;
+      steepAcc += kA * max(0.0, c);
+    }
+    if (uErrMode > 0.5) {
+      vec4 rw = uRefWaveA[i];
+      float rA = rw.w * uAmpScale;
+      if (rA >= 1e-4) {
+        refY += rA * cos(dot(rw.xy, aPos) - rw.z * uTime + uRefWaveP[i]);
+      }
+    }
   }
 
   vec3 nrm = normalize(cross(dPdz, dPdx));
   vWorldPos = pos;
   vNormal = nrm;
   vCrest = pos.y;
-  // Foam on steep crossing-sea peaks + orbital convergence
+  vErrH = (uErrMode > 0.5) ? abs(pos.y - refY) : 0.0;
   float jac = dPdx.x * dPdz.z - dPdx.z * dPdz.x;
   vFoam = clamp((1.0 - jac) * 1.45 + max(0.0, steepAcc - 0.52) * 1.15, 0.0, 1.0);
   gl_Position = uVP * vec4(pos, 1.0);
@@ -272,12 +303,12 @@ in vec3 vWorldPos;
 in vec3 vNormal;
 in float vFoam;
 in float vCrest;
+in float vErrH;
 out vec4 fragColor;
 
 uniform vec3 uCamPos, uSunDir, uSkyTop, uSkyHor, uSunCol, uDeepCol, uSssCol;
-uniform float uTime, uBioMode;
+uniform float uTime, uBioMode, uErrMode;
 
-// Lightweight procedural micro-ripple perturbation for glistening capillary waves
 vec3 microNormal(vec2 p, float t) {
   float a = sin(p.x * 0.55 + t * 1.9 + sin(p.y * 0.42 - t * 1.3));
   float b = cos(p.y * 0.68 - t * 2.2 + cos(p.x * 0.49 + t * 1.5));
@@ -293,18 +324,15 @@ void main() {
   vec3 mn = microNormal(vWorldPos.xz, uTime);
   vec3 N = normalize(vNormal + vec3(mn.x, 0.0, mn.z) * microFade);
 
-  // Schlick Fresnel
   float NoV = max(dot(N, V), 0.0);
   float fresnel = 0.02 + 0.98 * pow(1.0 - NoV, 5.0);
 
-  // Sky reflection
   vec3 R = reflect(-V, N);
   float rh = clamp(R.y, 0.0, 1.0);
   vec3 skyRefl = mix(uSkyHor, uSkyTop, pow(rh, 0.55));
   float sunSpec = pow(max(dot(R, L), 0.0), 180.0);
   float sunGlint = pow(max(dot(R, L), 0.0), 18.0);
 
-  // Subsurface scattering through thin sunlit wave crests
   float sssView = pow(clamp(dot(V, -L + N * 0.45), 0.0, 1.0), 3.0);
   float sssCrest = clamp((vCrest + 0.5) * 0.32, 0.0, 1.0);
   vec3 waterBody = uDeepCol * (0.45 + 0.55 * max(dot(N, L), 0.0))
@@ -313,19 +341,81 @@ void main() {
   vec3 col = mix(waterBody, skyRefl, clamp(fresnel * 1.1, 0.0, 0.95));
   col += uSunCol * (1.85 * sunSpec + 0.22 * sunGlint * fresnel);
 
-  // Whitecap foam (or glowing bioluminescent cyan foam in Biolum theme!)
   float foamMask = smoothstep(0.32, 0.92, vFoam);
   vec3 foamCol = mix(vec3(0.92, 0.96, 1.0) * (0.55 + 0.45 * max(dot(N, L), 0.15)),
                      vec3(0.15, 0.95, 1.0) * 1.45, uBioMode);
   col = mix(col, foamCol, foamMask * 0.82);
 
-  // Atmospheric distance fog into horizon
+  // Stark glowing neon crimson/amber error overlay showing exact |eta_DIA - eta_WRT| mis-prediction!
+  if (uErrMode > 0.5) {
+    float errGlow = smoothstep(0.65, 4.2, vErrH);
+    vec3 errCol = mix(vec3(1.4, 0.25, 0.05), vec3(2.2, 0.08, 0.55), errGlow);
+    col = mix(col, errCol, errGlow * 0.82);
+  }
+
   float fog = 1.0 - exp(-pow(dist * 0.0052, 2.0));
   col = mix(col, uSkyHor, clamp(fog, 0.0, 0.96));
 
-  // Filmic tone mapping
   col = col / (col + vec3(0.75));
   col = pow(max(col, 0.0), vec3(1.0 / 2.05));
+  fragColor = vec4(col, 1.0);
+}`;
+
+// 3D Glowing Spectral S_nl4(kx, ky) Landscape Shader — STARK visual proof of DIA breakdown!
+const SPEC3D_VS = `#version 300 es
+precision highp float;
+layout(location=0) in vec2 aPos;
+uniform mat4 uVP;
+uniform sampler2D uSpecTex;
+out float vVal;
+out float vRad;
+out vec2 vPolar;
+
+float sampleS(vec2 p) {
+  float r = length(p) / 145.0;
+  if (r > 1.0) return 0.0;
+  float ang = atan(p.y, p.x);
+  if (ang < 0.0) ang += 6.2831853;
+  float u = ang / 6.2831853;
+  // R channel stores (S_norm * 0.5 + 0.5) in [0..1]
+  float raw = texture(uSpecTex, vec2(u, r)).r;
+  return (raw - 0.5) * 2.0;
+}
+
+void main() {
+  float r = length(aPos) / 145.0;
+  float v = sampleS(aPos);
+  float sgn = v >= 0.0 ? 1.0 : -1.0;
+  float h = sgn * pow(abs(v), 0.65) * 34.0;
+  vVal = v;
+  vRad = r;
+  vPolar = aPos;
+  gl_Position = uVP * vec4(aPos.x, h, aPos.y, 1.0);
+}`;
+
+const SPEC3D_FS = `#version 300 es
+precision highp float;
+in float vVal;
+in float vRad;
+in vec2 vPolar;
+out vec4 fragColor;
+
+void main() {
+  if (vRad > 1.02) discard;
+  float av = pow(abs(vVal), 0.65);
+  vec3 base = vec3(0.04, 0.06, 0.11);
+  vec3 gainCol = mix(vec3(0.95, 0.22, 0.15), vec3(1.0, 0.88, 0.25), clamp(av * 1.25, 0.0, 1.0));
+  vec3 lossCol = mix(vec3(0.08, 0.30, 0.95), vec3(0.18, 0.92, 1.0), clamp(av * 1.25, 0.0, 1.0));
+  vec3 col = mix(base, (vVal >= 0.0 ? gainCol : lossCol), smoothstep(0.03, 0.65, av));
+
+  // Neon polar compass rings & spokes + contour lines
+  float ring = abs(fract(vRad * 4.0) - 0.5);
+  float contour = abs(fract(abs(vVal) * 8.0) - 0.5);
+  float ang = atan(vPolar.y, vPolar.x);
+  float spoke = abs(fract(ang / 0.5235988) - 0.5);
+  if (ring < 0.025 || spoke < 0.015) col += vec3(0.12, 0.18, 0.28);
+  if (contour < 0.045 && av > 0.08) col += vec3(0.28, 0.28, 0.30);
+  if (vRad > 0.985) col = vec3(0.45, 0.72, 1.0);
   fragColor = vec4(col, 1.0);
 }`;
 
@@ -341,6 +431,14 @@ function compileProg(vsSrc, fsSrc) {
 
 const skyProg = compileProg(SKY_VS, SKY_FS);
 const oceanProg = compileProg(OCEAN_VS, OCEAN_FS);
+const specProg = compileProg(SPEC3D_VS, SPEC3D_FS);
+const specTex = gl.createTexture();
+gl.bindTexture(gl.TEXTURE_2D, specTex);
+gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.REPEAT);
+gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+const specTexBuf = new Uint8Array(36 * 18 * 4);
 
 // Build 160x160 ocean mesh covering 320m x 320m physical ocean patch!
 const GRID = 160;
@@ -388,8 +486,11 @@ const uOc = {
   vp: gl.getUniformLocation(oceanProg, 'uVP'),
   time: gl.getUniformLocation(oceanProg, 'uTime'),
   ampScale: gl.getUniformLocation(oceanProg, 'uAmpScale'),
+  errMode: gl.getUniformLocation(oceanProg, 'uErrMode'),
   waveA: gl.getUniformLocation(oceanProg, 'uWaveA'),
   waveP: gl.getUniformLocation(oceanProg, 'uWaveP'),
+  refWaveA: gl.getUniformLocation(oceanProg, 'uRefWaveA'),
+  refWaveP: gl.getUniformLocation(oceanProg, 'uRefWaveP'),
   camPos: gl.getUniformLocation(oceanProg, 'uCamPos'),
   sunDir: gl.getUniformLocation(oceanProg, 'uSunDir'),
   skyTop: gl.getUniformLocation(oceanProg, 'uSkyTop'),
@@ -398,6 +499,10 @@ const uOc = {
   deepCol: gl.getUniformLocation(oceanProg, 'uDeepCol'),
   sssCol: gl.getUniformLocation(oceanProg, 'uSssCol'),
   bioMode: gl.getUniformLocation(oceanProg, 'uBioMode'),
+};
+const uSp = {
+  vp: gl.getUniformLocation(specProg, 'uVP'),
+  tex: gl.getUniformLocation(specProg, 'uSpecTex'),
 };
 
 const THEMES = [
@@ -463,20 +568,48 @@ resize();
 
 const waveABuf = new Float32Array(N_COMP * 4);
 const wavePBuf = new Float32Array(N_COMP);
+const refABuf  = new Float32Array(N_COMP * 4);
+const refPBuf  = new Float32Array(N_COMP);
 
-function uploadWaves(compA, compB, frac) {
+function fillWaveBuf(compA, compB, frac, outA, outP) {
   for (let i = 0; i < N_COMP; i++) {
     const a = compA[i], b = compB[i];
-    // Blend amplitudes smoothly across key frames (preserving exact wavenumbers of frame A/B)
-    const mixA = (1 - frac) * a[3] + frac * (i < compB.length ? b[3] : 0);
-    waveABuf[4*i+0] = (1 - frac) * a[0] + frac * b[0];
-    waveABuf[4*i+1] = (1 - frac) * a[1] + frac * b[1];
-    waveABuf[4*i+2] = (1 - frac) * a[2] + frac * b[2];
-    waveABuf[4*i+3] = mixA;
-    wavePBuf[i] = a[4];
+    outA[4*i+0] = (1 - frac) * a[0] + frac * b[0];
+    outA[4*i+1] = (1 - frac) * a[1] + frac * b[1];
+    outA[4*i+2] = (1 - frac) * a[2] + frac * b[2];
+    outA[4*i+3] = (1 - frac) * a[3] + frac * b[3];
+    outP[i] = a[4];
   }
-  gl.uniform4fv(uOc.waveA, waveABuf);
-  gl.uniform1fv(uOc.waveP, wavePBuf);
+}
+
+function uploadSpecTex(pack) {
+  const vals = pack[1]; // 18 freqs x 36 dirs in [-100..100]
+  for (let fi = 0; fi < 18; fi++) {
+    for (let ti = 0; ti < 36; ti++) {
+      const v = vals[fi * 36 + ti] / 100.0;
+      const b = Math.max(0, Math.min(255, Math.round((v * 0.5 + 0.5) * 255)));
+      const idx = (fi * 36 + ti) * 4;
+      specTexBuf[idx] = b; specTexBuf[idx+1] = b; specTexBuf[idx+2] = b; specTexBuf[idx+3] = 255;
+    }
+  }
+  gl.activeTexture(gl.TEXTURE0);
+  gl.bindTexture(gl.TEXTURE_2D, specTex);
+  gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 36, 18, 0, gl.RGBA, gl.UNSIGNED_BYTE, specTexBuf);
+}
+
+function renderSpec3D(vx, vy, vw, vh, vp, pack) {
+  gl.viewport(vx, vy, vw, vh);
+  gl.scissor(vx, vy, vw, vh);
+  gl.enable(gl.SCISSOR_TEST);
+  gl.clearColor(0.03, 0.05, 0.09, 1.0);
+  gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+  gl.enable(gl.DEPTH_TEST);
+  gl.useProgram(specProg);
+  gl.bindVertexArray(vao);
+  uploadSpecTex(pack);
+  gl.uniformMatrix4fv(uSp.vp, false, vp);
+  gl.uniform1i(uSp.tex, 0);
+  gl.drawElements(gl.TRIANGLES, indices.length, gl.UNSIGNED_INT, 0);
 }
 
 // Polar HUD Canvas Renderer
@@ -519,7 +652,7 @@ function drawPolarHud(fr) {
   pCtx.fillText('E', W - 9, cy + 3); pCtx.fillText('W', 9, cy + 3);
 }
 
-function renderViewport(vx, vy, vw, vh, cam, vp, th, tSec, compA, compB, frac) {
+function renderViewport(vx, vy, vw, vh, cam, vp, th, tSec, compA, compB, frac, errMode, refA, refB) {
   gl.viewport(vx, vy, vw, vh);
   gl.scissor(vx, vy, vw, vh);
   gl.enable(gl.SCISSOR_TEST);
@@ -547,6 +680,7 @@ function renderViewport(vx, vy, vw, vh, cam, vp, th, tSec, compA, compB, frac) {
   gl.uniformMatrix4fv(uOc.vp, false, vp);
   gl.uniform1f(uOc.time, tSec);
   gl.uniform1f(uOc.ampScale, ampScale);
+  gl.uniform1f(uOc.errMode, errMode ? 1.0 : 0.0);
   gl.uniform3fv(uOc.camPos, cam.eye);
   gl.uniform3fv(uOc.sunDir, th.sunDir);
   gl.uniform3fv(uOc.skyTop, th.skyTop);
@@ -555,9 +689,23 @@ function renderViewport(vx, vy, vw, vh, cam, vp, th, tSec, compA, compB, frac) {
   gl.uniform3fv(uOc.deepCol, th.deepCol);
   gl.uniform3fv(uOc.sssCol, th.sssCol);
   gl.uniform1f(uOc.bioMode, th.bio);
-  uploadWaves(compA, compB, frac);
+  fillWaveBuf(compA, compB, frac, waveABuf, wavePBuf);
+  gl.uniform4fv(uOc.waveA, waveABuf);
+  gl.uniform1fv(uOc.waveP, wavePBuf);
+  if (errMode && refA && refB) {
+    fillWaveBuf(refA, refB, frac, refABuf, refPBuf);
+    gl.uniform4fv(uOc.refWaveA, refABuf);
+    gl.uniform1fv(uOc.refWaveP, refPBuf);
+  }
   gl.drawElements(gl.TRIANGLES, indices.length, gl.UNSIGNED_INT, 0);
 }
+
+// Initialize default split-screen hurricane collision view!
+sel.value = String(caseIdx);
+document.getElementById('ampSlider').value = String(ampScale);
+document.getElementById('ampLbl').textContent = ampScale.toFixed(1) + '×';
+setView('split');
+setPolarMode('S');
 
 let lastTs = 0;
 function loop(ts) {
@@ -566,7 +714,7 @@ function loop(ts) {
   const c = DATA.cases[caseIdx];
   const nF = c.frames.length;
   if (evoPlay) {
-    frameF += dt * 0.95; // ~16 seconds per full 12-hour storm evolution cycle
+    frameF += dt * 0.95;
     if (frameF > nF - 1) frameF = 0.0;
     document.getElementById('tSlider').value = frameF.toFixed(2);
   }
@@ -585,25 +733,32 @@ function loop(ts) {
   document.getElementById('mWrt').textContent = `Hs ${wHs.toFixed(2)}m • Tp ${wTp.toFixed(1)}s`;
   document.getElementById('mDia').textContent = `Hs ${dHs.toFixed(2)}m • Tp ${dTp.toFixed(1)}s`;
 
+  const distNow = viewMode === 'spec3d' ? Math.max(camDist, 155.0) : camDist;
+  const pitchNow = viewMode === 'spec3d' ? Math.max(pitch, 0.58) : pitch;
   const eye = [
-    Math.cos(pitch) * Math.sin(yaw) * camDist,
-    Math.sin(pitch) * camDist + 3.0,
-    Math.cos(pitch) * Math.cos(yaw) * camDist,
+    Math.cos(pitchNow) * Math.sin(yaw) * distNow,
+    Math.sin(pitchNow) * distNow + 3.0,
+    Math.cos(pitchNow) * Math.cos(yaw) * distNow,
   ];
   const la = lookAt(eye, [0, 0, 0], [0, 1, 0]);
   const cam = { eye, fwd: la.fwd, right: la.right, up: la.up };
   const th = THEMES[themeIdx];
-  const tSec = ts * 0.0011;
+  const tSec = ts * 0.0012;
   const W = canvas.width, H = canvas.height;
 
   if (viewMode === 'single') {
     const vp = mul4(perspective(0.88, W / Math.max(H, 1), 0.5, 900.0), la.mat);
-    renderViewport(0, 0, W, H, cam, vp, th, tSec, f0.cw, f1.cw, frac);
-  } else {
+    renderViewport(0, 0, W, H, cam, vp, th, tSec, f0.cw, f1.cw, frac, false, null, null);
+  } else if (viewMode === 'split') {
     const hw = Math.floor(W / 2);
     const vp = mul4(perspective(0.88, hw / Math.max(H, 1), 0.5, 900.0), la.mat);
-    renderViewport(0, 0, hw, H, cam, vp, th, tSec, f0.cw, f1.cw, frac);
-    renderViewport(hw, 0, W - hw, H, cam, vp, th, tSec, f0.cd, f1.cd, frac);
+    renderViewport(0, 0, hw, H, cam, vp, th, tSec, f0.cw, f1.cw, frac, false, null, null);
+    renderViewport(hw, 0, W - hw, H, cam, vp, th, tSec, f0.cd, f1.cd, frac, showErrGlow, f0.cw, f1.cw);
+  } else {
+    const hw = Math.floor(W / 2);
+    const vp = mul4(perspective(0.82, hw / Math.max(H, 1), 0.5, 900.0), la.mat);
+    renderSpec3D(0, 0, hw, H, vp, f0.sw);
+    renderSpec3D(hw, 0, W - hw, H, vp, f0.sd);
   }
 
   drawPolarHud(f0);
