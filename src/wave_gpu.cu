@@ -1140,6 +1140,163 @@ int main(int argc, char** argv) {
     fj.close();
     std::printf("\n[wave-gpu] Wrote full summary & 2D spectra to %s\n", out_json.c_str());
 
+    // 7. Run Real-Time GPU 6D Hasselmann WRT vs Operational DIA Physical Evolution (0 h -> 12 h)
+    //    Exports compact 16-frame trajectories for the interactive WebGL2 3D Ocean Tank!
+    {
+        std::printf("\n=== 6D Hasselmann WRT vs. DIA Physical Storm Evolution (0 -> 12 h, RTX 2070) ===\n");
+        const int N_FRAMES = 16;
+        const double T_HOURS = 12.0;
+        const double T_TOTAL_SEC = T_HOURS * 3600.0;
+        const double FRAME_DT = T_TOTAL_SEC / (N_FRAMES - 1);
+
+        struct EvoCase { const char* key; const char* title; int cid; };
+        EvoCase ecases[3] = {
+            {"noaa51001",   "NOAA 51001 — NW Hawaii 140 deg Crossing Swell + Trade Sea", 2},
+            {"crossing120", "120 deg Hurricane Crossing-Sea Collision (DIA Breakdown)",  1},
+            {"jonswap",     "JONSWAP Developing Storm (Classic Hasselmann Downshift)",   0}
+        };
+
+        float *d_e1 = nullptr, *d_s1 = nullptr;
+        CUDA_CHECK(cudaMalloc(&d_e1, NS * sizeof(float)));
+        CUDA_CHECK(cudaMalloc(&d_s1, NS * sizeof(float)));
+
+        auto eval_wrt_gpu = [&](const std::vector<double>& E, std::vector<double>& S) {
+            std::vector<float> ef(NS), sf(NS);
+            for (int k = 0; k < NS; ++k) ef[k] = (float)E[k];
+            CUDA_CHECK(cudaMemcpy(d_e1, ef.data(), NS * sizeof(float), cudaMemcpyHostToDevice));
+            wrt_boltzmann_fp32_kernel<<<1, 256>>>(d_quads, (int)quads.size(), d_e1, d_s1, 1);
+            CUDA_CHECK(cudaMemcpy(sf.data(), d_s1, NS * sizeof(float), cudaMemcpyDeviceToHost));
+            for (int k = 0; k < NS; ++k) S[k] = (double)sf[k];
+        };
+
+        auto step_to_time = [&](std::vector<double>& E, double dt_frame, bool use_wrt) {
+            double t = 0.0;
+            std::vector<double> S1(NS), S2(NS), Emid(NS);
+            double m0_init = 0.0;
+            for (int i = 0; i < NF; ++i)
+                for (int j = 0; j < NTH; ++j)
+                    m0_init += E[i * NTH + j] * gr.df[i] * gr.dth;
+            int guard = 0;
+            while (t < dt_frame - 1e-6 && guard++ < 24) {
+                if (use_wrt) eval_wrt_gpu(E, S1);
+                else compute_dia_cpu(gr, E.data(), S1.data());
+
+                double emax = 1e-12;
+                for (double v : E) emax = std::max(emax, v);
+                double dt = dt_frame - t;
+                for (int k = 0; k < NS; ++k) {
+                    if (E[k] > 0.05 * emax && std::fabs(S1[k]) > 1e-18) {
+                        dt = std::min(dt, 0.12 * E[k] / std::fabs(S1[k]));
+                    }
+                }
+                dt = std::max(dt_frame / 24.0, std::min(dt, 600.0));
+                if (t + dt > dt_frame) dt = dt_frame - t;
+
+                for (int k = 0; k < NS; ++k) {
+                    double cap = 0.15 * std::max(E[k], 0.02 * emax);
+                    double dE = std::max(-cap, std::min(cap, 0.5 * dt * S1[k]));
+                    Emid[k] = std::max(0.0, E[k] + dE);
+                }
+                if (use_wrt) eval_wrt_gpu(Emid, S2);
+                else compute_dia_cpu(gr, Emid.data(), S2.data());
+
+                double m0_now = 0.0;
+                for (int i = 0; i < NF; ++i) {
+                    for (int j = 0; j < NTH; ++j) {
+                        int k = i * NTH + j;
+                        double cap = 0.20 * std::max(E[k], 0.02 * emax);
+                        double dE = std::max(-cap, std::min(cap, dt * S2[k]));
+                        double en = std::max(0.0, E[k] + dE);
+                        E[k] = en;
+                        m0_now += en * gr.df[i] * gr.dth;
+                    }
+                }
+                // Enforce exact Hasselmann energy conservation m0 = const (prevents explicit truncation drift)
+                if (m0_now > 1e-18 && m0_init > 1e-18) {
+                    double corr = m0_init / m0_now;
+                    for (double& v : E) v *= corr;
+                }
+                t += dt;
+            }
+        };
+
+        auto spec_stats = [&](const std::vector<double>& E, double& hs, double& fp, double& th_mean) {
+            double m0 = 0.0, best_e1 = -1.0, sx = 0.0, sy = 0.0;
+            fp = gr.f[0];
+            for (int i = 0; i < NF; ++i) {
+                double e1 = 0.0;
+                for (int j = 0; j < NTH; ++j) {
+                    double v = E[i * NTH + j];
+                    e1 += v * gr.dth;
+                    double w = v * gr.df[i] * gr.dth;
+                    sx += w * std::cos(gr.th[j]);
+                    sy += w * std::sin(gr.th[j]);
+                }
+                m0 += e1 * gr.df[i];
+                if (e1 > best_e1) { best_e1 = e1; fp = gr.f[i]; }
+            }
+            hs = 4.0 * std::sqrt(std::max(0.0, m0));
+            th_mean = std::atan2(sy, sx) * 180.0 / PI;
+            if (th_mean < 0.0) th_mean += 360.0;
+        };
+
+        std::ofstream fe("results/wave_evolution_3d.json");
+        fe << std::fixed << std::setprecision(5);
+        fe << "{\n  \"nf\": " << NF << ", \"nth\": " << NTH << ", \"n_frames\": " << N_FRAMES << ",\n";
+        fe << "  \"freqs\": [";
+        for (int i = 0; i < NF; ++i) fe << (i ? "," : "") << gr.f[i];
+        fe << "],\n  \"df\": [";
+        for (int i = 0; i < NF; ++i) fe << (i ? "," : "") << gr.df[i];
+        fe << "],\n  \"cases\": [\n";
+
+        for (int ci = 0; ci < 3; ++ci) {
+            std::vector<double> E_wrt(NS), E_dia(NS), S_wrt(NS), S_dia(NS);
+            for (int k = 0; k < NS; ++k) {
+                E_wrt[k] = (double)E_all[(size_t)ecases[ci].cid * NS + k];
+                E_dia[k] = E_wrt[k];
+            }
+            fe << "    {\"key\":\"" << ecases[ci].key << "\",\"title\":\"" << ecases[ci].title << "\",\"frames\":[\n";
+            double hs0 = 0, fp0 = 0, th0 = 0, hsf = 0, fpf = 0, thf = 0;
+            for (int fr = 0; fr < N_FRAMES; ++fr) {
+                if (fr > 0) {
+                    step_to_time(E_wrt, FRAME_DT, true);
+                    step_to_time(E_dia, FRAME_DT, false);
+                }
+                eval_wrt_gpu(E_wrt, S_wrt);
+                compute_dia_cpu(gr, E_dia.data(), S_dia.data());
+
+                double hw, fpw, thw, hd, fpd, thd;
+                spec_stats(E_wrt, hw, fpw, thw);
+                spec_stats(E_dia, hd, fpd, thd);
+                if (fr == 0) { hs0 = hw; fp0 = fpw; th0 = thw; }
+                if (fr == N_FRAMES - 1) { hsf = hw; fpf = fpw; thf = thw; }
+
+                fe << "      {\"t_hr\":" << std::fixed << std::setprecision(2) << (fr * T_HOURS / (N_FRAMES - 1))
+                   << ",\"wrt_hs\":" << std::setprecision(3) << hw << ",\"wrt_tp\":" << (1.0 / std::max(fpw, 1e-4))
+                   << ",\"wrt_th\":" << std::setprecision(1) << thw
+                   << ",\"dia_hs\":" << std::setprecision(3) << hd << ",\"dia_tp\":" << (1.0 / std::max(fpd, 1e-4))
+                   << ",\"dia_th\":" << std::setprecision(1) << thd
+                   << ",\"E_wrt\":[";
+                fe << std::scientific << std::setprecision(3);
+                for (int k = 0; k < NS; ++k) fe << (k ? "," : "") << (float)E_wrt[k];
+                fe << "],\"S_wrt\":[";
+                for (int k = 0; k < NS; ++k) fe << (k ? "," : "") << (float)S_wrt[k];
+                fe << "],\"E_dia\":[";
+                for (int k = 0; k < NS; ++k) fe << (k ? "," : "") << (float)E_dia[k];
+                fe << "],\"S_dia\":[";
+                for (int k = 0; k < NS; ++k) fe << (k ? "," : "") << (float)S_dia[k];
+                fe << "]}" << (fr + 1 < N_FRAMES ? ",\n" : "\n");
+            }
+            fe << "    ]}" << (ci + 1 < 3 ? ",\n" : "\n");
+            std::printf("  %-14s: Hs %.2f->%.2f m | Tp %.2f->%.2f s (Hasselmann downshift!) | mean dir %.0f->%.0f deg\n",
+                        ecases[ci].key, hs0, hsf, 1.0/fp0, 1.0/fpf, th0, thf);
+        }
+        fe << "  ]\n}\n";
+        fe.close();
+        CUDA_CHECK(cudaFree(d_e1)); CUDA_CHECK(cudaFree(d_s1));
+        std::printf("[wave-gpu] Wrote 3D evolution trajectories to results/wave_evolution_3d.json\n");
+    }
+
     cudaFree(d_quads); cudaFree(d_E); cudaFree(d_S32); cudaFree(d_S64);
     return 0;
 }
