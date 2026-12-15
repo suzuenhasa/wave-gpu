@@ -1,0 +1,11 @@
+wave-gpu
+build/
+*.o
+data/*.data_spec
+data/*.swdir
+data/*.swdir2
+data/*.swr1
+data/*.swr2
+data/*.bin
+results/*.json
+results/*.csv
