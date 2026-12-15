@@ -272,7 +272,7 @@ if (!gl) {{ alert('WebGL2 not supported in this browser'); }}
 const SKY_VS = `#version 300 es
 out vec2 vUv;
 void main() {{
-  vec2 p = vec2((gl_VertexID & 1) * 4.0 - 1.0, (gl_VertexID & 2) * 2.0 - 1.0);
+  vec2 p = vec2(float(gl_VertexID & 1) * 4.0 - 1.0, float(gl_VertexID & 2) * 2.0 - 1.0);
   vUv = p * 0.5 + 0.5;
   gl_Position = vec4(p, 0.9999, 1.0);
 }}`;
